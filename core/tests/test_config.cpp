@@ -1,3 +1,4 @@
+#include <array>
 #include <string>
 
 #include "lingtouch/config.h"
@@ -14,8 +15,8 @@ LT_TEST(defaults_parse_and_cover_every_key) {
   LT_CHECK(cfg.depth.min_valid_mm == 100);
   LT_CHECK(cfg.grid.height_band_min_m == 0.10);
   LT_CHECK(cfg.grid.height_band_max_m == 1.90);
-  // 状态 2 的表示方式：待 Hsinlung 定，默认未设定
-  LT_CHECK(!cfg.tactile.unknown_cell_policy.has_value());
+  // 状态 2 的表示方式：默认平
+  LT_CHECK(cfg.tactile.unknown_cell_policy == UnknownCellPolicy::kFlat);
   LT_CHECK(cfg.tactile.mirror_left_right);
   LT_CHECK(cfg.tactile.module_rot180);
   // 输出再读回应得到同样的参数
@@ -45,6 +46,29 @@ LT_TEST(number_parsing_ignores_locale_style_commas) {
   LT_CHECK(!parse_config("grid.ground_tolerance_m = 0,05\n", base, false));
   Result<Config> c = parse_config("grid.ground_tolerance_m = 0.05\n", base, false);
   LT_CHECK(c && c.value().grid.ground_tolerance_m == 0.05);
+}
+
+LT_TEST(imu_mount) {
+  const Config base = default_config().value();
+  // 装法没定：默认留空
+  LT_CHECK(!base.imu.axes_in_camera.has_value());
+  LT_CHECK(!base.imu.offset_in_camera_mm.has_value());
+  Result<Config> c = parse_config("imu.axes_in_camera = +z, -x, -y\nimu.offset_in_camera_mm = 0, -35.5, 12\n", base, false);
+  LT_CHECK_MSG(c, c.error());
+  if (c) {
+    const std::array<int, 3> want{{3, -1, -2}};
+    LT_CHECK(c.value().imu.axes_in_camera == want);
+    LT_CHECK(c.value().imu.offset_in_camera_mm.has_value() && (*c.value().imu.offset_in_camera_mm)[1] == -35.5);
+    Result<Config> again = parse_config(format_config(c.value()), Config{}, true);
+    LT_CHECK_MSG(again, again.error());
+    if (again) LT_CHECK(format_config(again.value()) == format_config(c.value()));
+  }
+  LT_CHECK(parse_config("imu.axes_in_camera = +x,+y,+z\n", base, false));
+  LT_CHECK(!parse_config("imu.axes_in_camera = +x,+y,-z\n", base, false));  // 镜像
+  LT_CHECK(!parse_config("imu.axes_in_camera = +x,-x,+z\n", base, false));  // 同一根轴
+  LT_CHECK(!parse_config("imu.axes_in_camera = x,y,z\n", base, false));     // 缺正负号
+  LT_CHECK(!parse_config("imu.axes_in_camera = +x,+y\n", base, false));
+  LT_CHECK(!parse_config("imu.offset_in_camera_mm = 1,2\n", base, false));
 }
 
 LT_TEST_MAIN()

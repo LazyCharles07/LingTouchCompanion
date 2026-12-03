@@ -1,22 +1,12 @@
-# 视觉感知交付
+# perception — CS30 感知
 
-当前交付为 **CS30 融合点阵 Android 2.0**。实时入口使用 640×480 原生深度，先复核可疑深度再发布点阵。RGB-D 回放使用配对文件，在手机上运行 YOLOv8s-seg 和几何融合。两种入口都按 K 导出 6 行 × 9 列 0/1 JSON。
-
-| 内容 | 入口 |
+| 目录 | 内容 |
 |---|---|
-| 安装包 | [deliverables/vision/android](deliverables/vision/android/README.md) |
-| 交接范围与限制 | [docs/vision/handoff.md](docs/vision/handoff.md) |
-| 使用与供电 | [docs/vision/android_usage.md](docs/vision/android_usage.md) |
-| Pipeline | [2.0 深度复核与融合](docs/vision/fusion_2_0.md) |
-| 环境、构建、测试 | [docs/vision/build_and_test.md](docs/vision/build_and_test.md) |
-| 检查结果 | [docs/vision/validation.md](docs/vision/validation.md) |
-| Android 源码 | [apps/android-cs30-live](apps/android-cs30-live/README.md) |
-| 独立 C++ 核心 | [vision/core](vision/core/README.md)、[vision/native](vision/native/README.md) |
-| 最小测试夹具与编码参考 | [tests/vision/fixtures](tests/vision/fixtures/README.md)、[tests/reference](tests/reference/README.md) |
-| 模型与离线参考 | [models](models/README.md)、[lab/rgbd_offline](lab/rgbd_offline/README.md) |
+| [native/](native/README.md) | C++：CS30 协议、标定解码、取流会话 `cs30_capture`（相机驱动的共用部分）、拆帧、深度几何、地面拟合、9×6 的 0/1/2；旧 `cs30_libusb` 只剩鸿蒙一个默认关闭的诊断选项在用 |
+| [cs30/](cs30/README.md) | CS30 免 SDK 取流的协议材料（10/25 在电脑上做的结论、启动序列、标定 blob、参考帧） |
+| [lab/](lab/README.md) | Python 实验位：可选的离线 RGB-D 原型 |
+| [models/](models/README.md) | 离线原型用的模型 |
 
-所有新增代码、方案、模型、测试、安装包均在本目录。命令默认从 **perception 目录**执行；生成文件写入本目录 `.build/vision` 或应用的忽略目录，不随源码提交。
+相机驱动只有一套：共用部分是 `native/` 的 `cs30_capture`，平台部分在 `apps/android`、`apps/harmony` 的 `cs30_sensor_adapter` 和 `*_usb_transport`，接口是 `core/include/lingtouch/modules.h` 的 `SensorAdapter`。实现和限制见 [CS30 手机端采集说明](docs/camera/cs30_mobile_capture.md)。
 
-`native/` 和 `cs30/` 保留团队原有实现与协议材料，继续服务仓库根目录的旧 `core` 和外壳；本次实时应用使用独立的 `vision/core`、`vision/native`，不修改团队公共接口，也不链接旧核心。两套库具有相同命名空间，不应同时链接进一个应用。相机协议/标定材料由 `cs30/` 共用。
-
-2.0 安装包、回放所需的 ONNX 模型、许可与验证摘要均随源码交付。原始实拍样本由使用者按需要在本机准备。
+视觉同学 11/06 交付的独立实时 App（`android-cs30-live`、`vision/core`、`vision/native`、APK 和对应文档）已不再使用，移到 [archive/perception_cs30_live](../archive/perception_cs30_live/README.md)。其中 [usb_troubleshooting.md](../archive/perception_cs30_live/docs/vision/usb_troubleshooting.md) 记有手机实测的重连处理，主驱动目前还没有。

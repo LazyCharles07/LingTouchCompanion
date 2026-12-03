@@ -3,11 +3,18 @@
  * 界面不放假数据：没连设备显示「未连接」，拿不到的值不显示。
  */
 import { abilityAccessCtrl, common, Permissions } from '@kit.AbilityKit';
-import core from 'libentry.so';
-import { Cs30Usb } from '../usb/Cs30Usb';
+import core, { InteractionState, RecordingStats } from 'libentry.so';
+import { VoiceController } from '../common/VoiceController';
+import { cs30Usb } from '../usb/Cs30Usb';
+import { CameraGridCounts } from '../usb/CameraMessages';
 import { HandleCallbacks, HandleLink, HandleState } from '../device/HandleLink';
 import { WitImuLink } from '../device/WitImuLink';
 import { startKeepAlive, stopKeepAlive } from '../common/KeepAlive';
+import { CameraPreview, PreviewImages } from '../camera/CameraPreview';
+import { PreviewImage } from '../camera/PreviewImage';
+import { PreviewSurface, PreviewView, PreviewTile } from '../camera/PreviewSurface';
+import { FrameCallback } from '@kit.ArkUI';
+import { image } from '@kit.ImageKit';
 
 interface GroundJson {
   ok: boolean;
@@ -23,6 +30,7 @@ interface GridJson {
   frame_id: number | null;
   cells: string | null;
   ground: GroundJson;
+  counts: CameraGridCounts;
 }
 
 interface StatsJson {
@@ -34,6 +42,8 @@ interface StatsJson {
   frames_processed: number;
   frames_dropped_busy: number;
   last_process_ms: number;
+  last_queue_wait_ms: number;
+  last_frame_age_ms: number;
 }
 
 class GridRow {
@@ -53,7 +63,7 @@ const POLICY_FLAT = 1;
 const POLICY_RAISED = 2;
 const POLL_MS = 200;
 
-const usb = new Cs30Usb();
+const usb = cs30Usb;
 const callbacks = new HandleCallbacks();
 const handle = new HandleLink(callbacks);
 const imu = new WitImuLink();
@@ -79,31 +89,120 @@ function stateText(s: HandleState): string {
   return '未连接';
 }
 
+class PreviewCommit extends FrameCallback {
+  private surface: PreviewSurface;
+  private revision: number;
+  constructor(surface: PreviewSurface, revision: number) { super(); this.surface = surface; this.revision = revision; }
+  onIdle(timeLeftInNano: number): void { this.surface.committed(this.revision); }
+}
+
 @Entry
 @Component
 struct Index {
   @State coreError: string = '';
   @State cameraText: string = '相机：未连接';
+  @State interactionText: string = '';
+  @State voiceText: string = '语音准备中';
+  @State wakeEnabled: boolean = true;
+  @State commandText: string = '';
+  private voice: VoiceController = new VoiceController(() => this.context());
   @State gridStatus: string = '栅格：未连接';
   @State rows: GridRow[] = [];
   @State handleText: string = '手柄：未连接';
   @State imuText: string = 'IMU：未连接';
+  @State recording: boolean = false;
+  @State recordingBusy: boolean = false;
+  @State recordingText: string = '录制已停止';
+  @State recordingNote: string = '';
+  @State recordingPath: string = '';
+  private recordingError: string = '';
+  private recordingPending: Promise<string> | undefined = undefined;
+  private recordingAlive: boolean = true;
+  private recordingPageVisible: boolean = true;
+  private recordingSequence: number = 0;
   @State policy: number = POLICY_UNSET;
   @State sendText: string = '';
   @State continuous: boolean = false;
   @State keepAlive: boolean = false;
   @State planeText: string = '';
   @State detailText: string = '';
+  @State groundDetail: string = '';
+  @State previewText: string = '尚无相机画面';
+  @State previewProgress: string = '';
+  @State colorFirst: image.PixelMap | undefined = undefined;
+  @State colorSecond: image.PixelMap | undefined = undefined;
+  @State depthFirst: image.PixelMap | undefined = undefined;
+  @State depthSecond: image.PixelMap | undefined = undefined;
+  @State colorFirstToken: number = 0;
+  @State colorSecondToken: number = 0;
+  @State depthFirstToken: number = 0;
+  @State depthSecondToken: number = 0;
+  @State colorFront: number = -1;
+  @State depthFront: number = -1;
+  private imageEvents: number = 0;
+  private imageFailures: number = 0;
+  private preview: CameraPreview = new CameraPreview((images: PreviewImages | undefined, message: string) => {
+    if (images === undefined) { this.colorSurface.clear(); this.depthSurface.clear(); }
+    else {
+      if (images.color !== undefined) this.colorSurface.offer(new PreviewTile(images.colorToken, images.color));
+      if (images.depth !== undefined) this.depthSurface.offer(new PreviewTile(images.depthToken, images.depth));
+    }
+    this.previewText = message;
+  }, usb);
+  private colorSurface: PreviewSurface = new PreviewSurface((view: PreviewView) => {
+    this.colorFirstToken = view.first.token; this.colorSecondToken = view.second.token;
+    this.colorFirst = view.first.map; this.colorSecond = view.second.map; this.colorFront = view.front;
+    this.getUIContext().postFrameCallback(new PreviewCommit(this.colorSurface, view.revision));
+  }, (token: number) => this.preview.attached(token), (token: number) => this.preview.detached(token),
+    (token: number) => this.preview.colorDisplayed(token),
+    (token: number, message: string) => this.preview.colorRejected(token, message),
+    (revision: number) => this.getUIContext().postFrameCallback(new PreviewCommit(this.colorSurface, revision)));
+  private depthSurface: PreviewSurface = new PreviewSurface((view: PreviewView) => {
+    this.depthFirstToken = view.first.token; this.depthSecondToken = view.second.token;
+    this.depthFirst = view.first.map; this.depthSecond = view.second.map; this.depthFront = view.front;
+    this.getUIContext().postFrameCallback(new PreviewCommit(this.depthSurface, view.revision));
+  }, (token: number) => this.preview.attached(token), (token: number) => this.preview.detached(token),
+    (token: number) => this.preview.depthDisplayed(token),
+    (token: number, message: string) => this.preview.depthRejected(token, message),
+    (revision: number) => this.getUIContext().postFrameCallback(new PreviewCommit(this.depthSurface, revision)));
+  private lastGroundAt: number = 0;
+  private lastGridStatus: string = '';
+  private lastCellsKey: string = '!initial';
+  private lastDetailAt: number = 0;
+  private lastRefreshAt: number = 0;
+  private maxRefreshLagMs: number = 0;
   private timer: number = -1;
   private framesSent: number = 0;
   private lastFrames: number = -1;
   private lastFramesAt: number = 0;
   private fps: number = -1;
+  private lastPerfAt: number = 0;
+
+  private imageLoaded(surface: PreviewSurface, channel: string, slot: number, token: number,
+    status: number, width: number, height: number, contentWidth: number, contentHeight: number): void {
+    const accepted = surface.loaded(slot, token, status, width, height, contentWidth, contentHeight);
+    this.imageEvents++;
+    if (this.imageEvents <= 8 || this.imageEvents % 60 === 0)
+      console.info('[LTCameraImage] ' + JSON.stringify({ channel: channel, event: 'complete', slot: slot,
+        token: token, status: status, width: width, height: height, contentWidth: contentWidth,
+        contentHeight: contentHeight, accepted: accepted }));
+  }
+  private imageFailed(surface: PreviewSurface, channel: string, slot: number, token: number, message: string): void {
+    const detail = typeof message === 'string' && message !== '' ? message : '图像控件未提供失败原因';
+    const accepted = surface.failed(slot, token, detail);
+    this.imageFailures++;
+    if (this.imageFailures <= 8 || this.imageFailures % 30 === 0)
+      console.warn('[LTCameraImage] ' + JSON.stringify({ channel: channel, event: 'error', slot: slot,
+        token: token, accepted: accepted, message: detail.slice(0, 240) }));
+  }
 
   aboutToAppear(): void {
+    this.recordingAlive = true;
+    this.recordingPageVisible = true;
     this.coreError = core.init();
     if (!this.coreError) {
-      this.policy = core.configUnknownPolicy();  // 0 = 待 Hsinlung 定，不预选
+      this.recording = (JSON.parse(core.recordingStats()) as RecordingStats).active;
+      this.policy = core.configUnknownPolicy();  // 默认配置是平；配置留空时为 0，不预选
     }
     callbacks.onState = (s: HandleState) => {
       this.handleText = `手柄：${stateText(s)}`;
@@ -114,17 +213,55 @@ struct Index {
       }
     };
     callbacks.onButton = () => {
-      this.sendText = '手柄：按键扫描请求（0x04）';
+      core.handleButton();
+      this.sendText = '手柄：模式切换请求（0x04）';
+    };
+    callbacks.isFrameCurrent = (queued: Uint8Array): boolean => {
+      if (this.policy === POLICY_UNSET) return false;
+      const encoded = core.encodeLatestPcb12(this.policy);
+      if (encoded === undefined) return false;
+      const latest = new Uint8Array(encoded);
+      if (latest.length !== queued.length) return false;
+      for (let i = 0; i < latest.length; i++) if (latest[i] !== queued[i]) return false;
+      return true;
     };
     this.requestPermissions();
-    this.timer = setInterval(() => this.refresh(), POLL_MS);
+    this.startPolling();
   }
 
   aboutToDisappear(): void {
+    this.recordingAlive = false;
+    this.recordingPageVisible = false;
+    this.finishRecording().catch((e: Error) => console.error('关闭调试录制失败：' + e.message));
+    this.voice.pause();
+    this.preview.stop();
     imu.disconnect();
-    if (this.timer >= 0) {
-      clearInterval(this.timer);
-    }
+    this.stopPolling();
+  }
+
+  onPageShow(): void {
+    this.recordingPageVisible = true;
+    if (!this.recording && !this.recordingBusy) this.voice.resume();
+    this.preview.start();
+    this.startPolling();
+  }
+
+  onPageHide(): void {
+    this.recordingPageVisible = false;
+    this.voice.pause();
+    this.preview.stop();
+    this.stopPolling();
+  }
+
+  private startPolling(): void {
+    if (this.timer >= 0) return;
+    this.lastRefreshAt = 0;
+    this.timer = setInterval(() => this.refresh(), POLL_MS);
+  }
+
+  private stopPolling(): void {
+    if (this.timer >= 0) clearInterval(this.timer);
+    this.timer = -1;
   }
 
   private context(): common.UIAbilityContext {
@@ -134,14 +271,25 @@ struct Index {
   private async requestPermissions(): Promise<void> {
     const perms: Permissions[] = [
       'ohos.permission.ACCESS_BLUETOOTH',
+      'ohos.permission.MICROPHONE',
       'ohos.permission.APPROXIMATELY_LOCATION',
       'ohos.permission.LOCATION'
     ];
     try {
-      await abilityAccessCtrl.createAtManager().requestPermissionsFromUser(this.context(), perms);
+      const result = await abilityAccessCtrl.createAtManager().requestPermissionsFromUser(this.context(), perms);
+      this.voice.setMicrophoneAuthorized(result.authResults[1] === 0);
     } catch (e) {
       this.detailText = `申请权限失败：${JSON.stringify(e)}`;
     }
+  }
+
+  private async beginVoice(): Promise<void> {
+    try {
+      const result = await abilityAccessCtrl.createAtManager().requestPermissionsFromUser(this.context(), ['ohos.permission.MICROPHONE']);
+      const granted = result.authResults[0] === 0;
+      this.voice.setMicrophoneAuthorized(granted);
+      if (granted) this.voice.startListening();
+    } catch (e) { this.voiceText = '麦克风权限检查失败：' + (e as Error).message; }
   }
 
   private sendLatest(): string {
@@ -151,7 +299,7 @@ struct Index {
     if (this.policy === POLICY_UNSET) {
       return '状态 2 的触点表示还没选（平或凸），不能发帧';
     }
-    const frame = core.encodeLatest(this.policy);
+    const frame = core.encodeLatestPcb12(this.policy);  // 新板 10 字节，出行图按 C4-AI 决赛版拼帧
     if (frame === undefined) {
       const err = core.lastError();
       if (this.continuous) {
@@ -168,44 +316,132 @@ struct Index {
     return err;
   }
 
+  private async changeRecording(enabled: boolean): Promise<void> {
+    if (this.recordingBusy) return;
+    this.recordingBusy = true;
+    this.recording = enabled;
+    if (enabled) this.voice.pause();
+    this.recordingError = '';
+    const directory = enabled ? `${this.context().filesDir}/recordings/session_${Date.now()}_${++this.recordingSequence}` : '';
+    try {
+      const pending = core.recordingTask(enabled ? 'start' : 'stop', directory, this.recordingNote);
+      this.recordingPending = pending;
+      const error = await pending;
+      if (this.recordingAlive) {
+        this.recordingError = error;
+        if (enabled && error === '') this.recordingPath = directory;
+        this.recording = (JSON.parse(core.recordingStats()) as RecordingStats).active;
+      }
+    } catch (e) {
+      if (this.recordingAlive) {
+        this.recordingError = (e as Error).message;
+        this.recording = (JSON.parse(core.recordingStats()) as RecordingStats).active;
+      }
+    } finally {
+      this.recordingPending = undefined;
+      if (this.recordingAlive) this.recordingBusy = false;
+      if (this.recordingAlive && this.recordingPageVisible && !this.recording) this.voice.resume();
+    }
+  }
+
+  private async finishRecording(): Promise<void> {
+    const pending = this.recordingPending;
+    if (pending !== undefined) {
+      try { await pending; } catch (e) { console.warn('等待录制操作：' + (e as Error).message); }
+    }
+    if ((JSON.parse(core.recordingStats()) as RecordingStats).active) {
+      const error = await core.recordingTask('stop', '', '');
+      if (error !== '') console.error('关闭调试录制失败：' + error);
+    }
+  }
+
   private refresh(): void {
+    if (this.coreError === '') {
+      try {
+        const state = JSON.parse(core.interactionState()) as InteractionState;
+        const mode = state.mode === 2 ? '高度图' : state.mode === 3 ? '寻找' + state.target : state.mode === 4 ? '楼梯对准' : '出行图';
+        this.interactionText = '模式：' + mode + '\n' + state.announcement + '\n' + state.unavailable + '\n听到：' + state.transcript;
+        if (!state.frameAvailable) handle.cancelPending();
+        this.voice.onSnapshot(state); this.voiceText = this.voice.status;
+      } catch (e) { this.voiceText = '交互状态读取失败：' + (e as Error).message; }
+    }
+    const refreshAt = Date.now();
+    if (this.lastRefreshAt !== 0) {
+      this.maxRefreshLagMs = Math.max(this.maxRefreshLagMs, refreshAt - this.lastRefreshAt - POLL_MS);
+    }
+    this.lastRefreshAt = refreshAt;
     if (this.coreError) {
       this.gridStatus = `核心初始化失败：${this.coreError}`;
       return;
     }
-    this.cameraText = `相机：${usb.status}`;
+    usb.refresh();
+    const recordingStats = JSON.parse(core.recordingStats()) as RecordingStats;
+    if (!this.recordingBusy) this.recording = recordingStats.active;
+    this.recordingText = (this.recordingBusy ? '录制操作处理中' : recordingStats.active ? '录制中，算法暂停' : '录制已停止') +
+      `\n相机 ${recordingStats.frames_written} 帧，IMU ${recordingStats.imu_notifies_written} 条，` +
+      `丢弃相机 ${recordingStats.frames_dropped} 帧 / IMU ${recordingStats.imu_notifies_dropped} 条，` +
+      `${recordingStats.bytes_written} 字节\n${this.recordingPath}` + (this.recordingError ? '\n' + this.recordingError : '');
+    const mode = usb.cameraStatus();
+    const requested = usb.requestedTransport() === 'fd' ? '原生 FD' : '系统 USB';
+    const actual = !mode.receiving ? '等待取流' :
+      (mode.transport === 'fd' ? '原生 FD' : (mode.transport === 'system' ? '系统 USB' : '未知'));
+    this.cameraText = `相机：${usb.status}；请求：${requested}；实际：${actual}`;
+    this.preview.update().catch((e: Error) => {
+      this.previewText = `预览失败：${e.message}`;
+    });
     const sample = core.latestImu();
     this.imuText = sample ? `IMU：${imu.state}\n${sample}` : `IMU：${imu.state}`;
     const g = JSON.parse(core.gridJson()) as GridJson;
     if (g.status === 'ok') {
-      this.gridStatus = `栅格：正常（离地 ${(g.ground.height_m ?? 0).toFixed(2)} m，俯仰 ${(g.ground.pitch_deg ?? 0).toFixed(0)}°）`;
+      this.gridStatus = '栅格：正常';
     } else if (g.status === 'ground_fit_failed') {
-      this.gridStatus = `栅格：降级，整张为未知（地面拟合失败：${g.failure}）`;
+      this.gridStatus = '栅格：地面拟合失败，整张为未知';
     } else if (g.status === 'no_calibration') {
-      this.gridStatus = `栅格：没有可用内参（${g.failure}）`;
+      this.gridStatus = '栅格：没有可用内参，整张为未知';
     } else {
       this.gridStatus = '栅格：未连接';
     }
-    const rows: GridRow[] = [];
-    for (let r = 0; r < 6; r++) {
-      const far = 3.4 - 0.4 * r;
-      const label = `第 ${r + 1} 行（${(far - 0.4).toFixed(1)} 到 ${far.toFixed(1)} 米）`;
-      if (g.cells === null) {
-        rows.push(new GridRow(`${r}:-`, '—', `${label}：无数据`));
-        continue;
-      }
-      const part = g.cells.substring(r * 9, r * 9 + 9);
-      const symbols: string[] = [];
-      const words: string[] = [];
-      for (let c = 0; c < 9; c++) {
-        symbols.push(symbol(part.charAt(c)));
-        words.push(word(part.charAt(c)));
-      }
-      rows.push(new GridRow(`${r}:${part}`, symbols.join(' '), `${label}：${words.join('，')}`));
+    // Keep the main status independent of per-frame numeric diagnostics.
+    // State changes remain immediate; only the detailed numbers are throttled.
+    const groundNow = Date.now();
+    if (g.status !== this.lastGridStatus || groundNow - this.lastGroundAt >= 1000) {
+      this.groundDetail = g.status === 'ok' ?
+        `地面估计：离地 ${(g.ground.height_m ?? 0).toFixed(2)} m，俯仰 ${(g.ground.pitch_deg ?? 0).toFixed(0)}°` :
+        (g.failure ? `地面诊断：${g.failure}` : '');
+      this.lastGridStatus = g.status;
+      this.lastGroundAt = groundNow;
     }
-    this.rows = rows;
+    const cellsKey = g.cells ?? 'no_frame';
+    if (cellsKey !== this.lastCellsKey) {
+      const rows: GridRow[] = [];
+      for (let r = 0; r < 6; r++) {
+        const far = 3.4 - 0.4 * r;
+        const label = `第 ${r + 1} 行（${(far - 0.4).toFixed(1)} 到 ${far.toFixed(1)} 米）`;
+        if (g.cells === null) {
+          rows.push(new GridRow(`${r}:-`, '—', `${label}：无数据`));
+          continue;
+        }
+        const part = g.cells.substring(r * 9, r * 9 + 9);
+        const symbols: string[] = [];
+        const words: string[] = [];
+        for (let c = 0; c < 9; c++) {
+          symbols.push(symbol(part.charAt(c)));
+          words.push(word(part.charAt(c)));
+        }
+        rows.push(new GridRow(`${r}:${part}`, symbols.join(' '), `${label}：${words.join('，')}`));
+      }
+      this.rows = rows;
+      this.lastCellsKey = cellsKey;
+    }
 
+    // Preview/USB need a responsive event loop; large diagnostic strings and
+    // unchanged row arrays do not need to be rebuilt at the preview rate.
+    if (refreshAt - this.lastDetailAt < 1000) return;
+    this.lastDetailAt = refreshAt;
     const st = JSON.parse(core.statsJson()) as StatsJson;
+    const capture = usb.cameraStatus();
+    this.previewProgress = `已收 ${capture.receivedFrames} 组；${this.preview.progress()}；` +
+      `距新数据 ${capture.lastFrameAgeMs >= 0 ? capture.lastFrameAgeMs.toFixed(0) + ' ms' : '无数据'}`;
     const now = Date.now();
     if (this.lastFrames < 0) {
       this.lastFrames = st.frames_processed;
@@ -219,30 +455,77 @@ struct Index {
     if (usb.path !== '' && this.fps >= 0) {
       lines.push(`处理帧率 ${this.fps.toFixed(1)} 帧/秒（实测，最近 2 秒）`);
     }
-    lines.push(`传输 ${st.transfers}（回调 ${usb.callbacks}，回调错误 ${usb.callbackErrors}），拼帧 ${st.frames}，` +
-      `丢弃不完整 ${st.incomplete}，包错误 ${st.packet_errors}，UVC 错误位 ${st.uvc_errors}，` +
+    lines.push(`回调 ${usb.callbacks}，回调错误 ${usb.callbackErrors}，已处理 ${st.frames_processed} 帧，` +
       `计算忙时替换 ${st.frames_dropped_busy}，上一帧计算 ${st.last_process_ms} ms`);
+    lines.push(`采集进度：已收 ${capture.receivedFrames} 组，最新帧 ${capture.captureFrameId}，` +
+      `距上一组 ${capture.lastFrameAgeMs >= 0 ? capture.lastFrameAgeMs.toFixed(0) + ' ms' : '无数据'}；` +
+      `预览复制 ${capture.previewCopies} 次，界面刷新最大延迟 ${this.maxRefreshLagMs} ms`);
+    lines.push(this.preview.diagnostics());
+    lines.push(`格栅帧 ${g.frame_id ?? 0}：有效深度 ${g.counts.value_valid}/${g.counts.pixels}，` +
+      `边缘过滤后 ${g.counts.after_wrap}，飞点过滤后 ${g.counts.after_flying}，格栅内 ${g.counts.in_grid}`);
+    lines.push(`算法排队 ${st.last_queue_wait_ms.toFixed(1)} ms，处理后帧龄 ${st.last_frame_age_ms.toFixed(1)} ms`);
     lines.push(`已发帧 ${this.framesSent}，手柄确认刷新 ${handle.framesShown}`);
-    lines.push(core.deviceSummary());
+    lines.push(usb.diagnostics);
     this.detailText = lines.join('\n');
+    if (refreshAt - this.lastPerfAt >= 5000) {
+      this.lastPerfAt = refreshAt;
+      console.info('[LTCameraUI] ' + this.preview.metrics() + ' refreshLagMaxMs=' + this.maxRefreshLagMs);
+    }
   }
 
   build() {
     Scroll() {
       Column({ space: 8 }) {
+        Text(this.interactionText).fontSize(18)
+        Text(this.voiceText).fontSize(16)
+        TextInput({ text: this.commandText, placeholder: '输入指令，例如：帮我找水杯' })
+          .onChange((value: string) => { this.commandText = value; })
+        Button('执行文字指令').onClick(() => { this.voiceText = core.submitText(this.commandText) || '指令已处理'; })
+        Row({ space: 8 }) {
+          Text('前台语音唤醒：灵触随行')
+          Toggle({ type: ToggleType.Switch, isOn: this.wakeEnabled })
+            .onChange((enabled: boolean) => { this.wakeEnabled = enabled; this.voice.setWakeEnabled(enabled); })
+        }
+        Button('开始说话').onClick(() => { this.beginVoice(); })
+        Button('结束说话并执行').onClick(() => { this.voice.stopListening(); })
+        Button('取消本次说话').onClick(() => { this.voice.stopListening(true); })
         Text('灵触 · 端侧骨架').fontSize(24)
         Text(this.cameraText).fontSize(16)
-        Button('连接相机（usbSubmitTransfer）').onClick(async () => {
+        Button('连接相机（深度和彩色）').onClick(async () => {
           const err = await usb.startSubmitTransfer();
           this.cameraText = err ? `相机：开流失败：${err}` : `相机：${usb.status}`;
         })
-        Button('连接相机（备选：fd + libusb）').onClick(async () => {
-          const err = await usb.startViaFd();
+        Button('重新启动取流').onClick(async () => {
+          const err = await usb.restart();
           this.cameraText = err ? `相机：开流失败：${err}` : `相机：${usb.status}`;
         })
         Button('断开相机').onClick(async () => {
-          await usb.stop();
+          try { await usb.stop(); }
+          catch (e) { this.cameraText = '相机：断开失败：' + (e as Error).message; }
         })
+
+        Row({ space: 8 }) {
+          Column({ space: 4 }) {
+            Text('彩色画面').fontSize(13)
+            PreviewImage({ firstSource: $colorFirst, secondSource: $colorSecond,
+              firstToken: this.colorFirstToken, secondToken: this.colorSecondToken, front: this.colorFront,
+              label: 'CS30 彩色实时画面',
+              onLoaded: (slot: number, token: number, status: number, w: number, h: number, cw: number, ch: number) =>
+                this.imageLoaded(this.colorSurface, 'color', slot, token, status, w, h, cw, ch),
+              onFailed: (slot: number, token: number, message: string) => this.imageFailed(this.colorSurface, 'color', slot, token, message) })
+          }.layoutWeight(1)
+          Column({ space: 4 }) {
+            Text('深度画面').fontSize(13)
+            PreviewImage({ firstSource: $depthFirst, secondSource: $depthSecond,
+              firstToken: this.depthFirstToken, secondToken: this.depthSecondToken, front: this.depthFront,
+              label: 'CS30 深度实时画面，近亮远暗，黑色表示没有深度或超出显示范围',
+              onLoaded: (slot: number, token: number, status: number, w: number, h: number, cw: number, ch: number) =>
+                this.imageLoaded(this.depthSurface, 'depth', slot, token, status, w, h, cw, ch),
+              onFailed: (slot: number, token: number, message: string) => this.imageFailed(this.depthSurface, 'depth', slot, token, message) })
+          }.layoutWeight(1)
+        }.width('100%')
+        Text(`${this.previewText}；深度 0.1～5 m，近亮远暗，黑色为无深度或超出显示范围`).fontSize(12)
+        Text(this.previewProgress).fontSize(12)
 
         Text(this.gridStatus).fontSize(16)
         Text('从远到近 6 行、从左到右 9 列；· 空  ■ 障碍  ? 未知（相机视角，未做穿戴镜像）').fontSize(13)
@@ -252,6 +535,7 @@ struct Index {
             .fontFamily('monospace')
             .accessibilityText(row.label)
         }, (row: GridRow) => row.key)
+        Text(this.groundDetail).fontSize(13)
 
         Text(this.handleText).fontSize(16)
         Button('扫描并连接手柄').onClick(() => {
@@ -266,7 +550,19 @@ struct Index {
           imu.disconnect();
         })
 
-        Text('未知（状态 2）在触点上表示为：（待 Hsinlung 定，每次需手选）').fontSize(14)
+        TextInput({ text: this.recordingNote, placeholder: '调试录制备注（可选）' })
+          .onChange((text: string) => { this.recordingNote = text; })
+        Row({ space: 8 }) {
+          Toggle({ type: ToggleType.Switch, isOn: this.recording })
+            .enabled(!this.recordingBusy)
+            .onChange((enabled: boolean) => {
+              if (enabled !== this.recording && !this.recordingBusy) this.changeRecording(enabled);
+            })
+          Text('调试录制相机与 IMU（录制时暂停算法）')
+        }
+        Text(this.recordingText).fontSize(13)
+
+        Text('未知（状态 2）在触点上表示为：（默认平，测试时可改）').fontSize(14)
         Row({ space: 12 }) {
           Radio({ value: 'flat', group: 'policy' })
             .checked(this.policy === POLICY_FLAT)

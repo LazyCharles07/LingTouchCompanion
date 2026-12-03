@@ -3,9 +3,14 @@
 /oh_modules
 /entry/oh_modules
 /.hvigor
+/.build-cache/
 /.idea
 /entry/.preview
 /entry/.cxx
 /local.properties
 /oh-package-lock.json5
 /entry/oh-package-lock.json5
+/.sign
+/entry/src/main/resources/rawfile/voice/
+/entry/libs/arm64-v8a/libsherpa-onnx-c-api.so
+/entry/libs/arm64-v8a/libonnxruntime.so

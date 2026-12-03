@@ -1,0 +1,42 @@
+COMMAND "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\cmake.exe" --build D:\Charles\ShandongUniversity(Weihai)\Lingjing\LingTouch_Companion\tmp\fork-main-sync-2026-12-03\.build\fork-sync-android --target lingtouch_jni --parallel 4
+EXIT 0
+[1/40] Building CXX object lingtouch_core/CMakeFiles/lingtouch_base.dir/src/types.cpp.o
+[2/40] Building CXX object lingtouch_core/CMakeFiles/lingtouch_base.dir/src/tactile_pcb12.cpp.o
+[3/40] Building CXX object lingtouch_core/CMakeFiles/lingtouch_base.dir/src/tactile_legacy.cpp.o
+[4/40] Building CXX object lingtouch_core/CMakeFiles/lingtouch_base.dir/src/wit_ble_imu_adapter.cpp.o
+[5/40] Building CXX object lingtouch_core/perception/CMakeFiles/lingtouch_perception.dir/src/cs30_protocol.cpp.o
+[6/40] Building CXX object lingtouch_core/perception/CMakeFiles/lingtouch_perception.dir/src/cs30_calibration.cpp.o
+[7/40] Building CXX object lingtouch_core/perception/CMakeFiles/lingtouch_perception.dir/src/uvc_frame_assembler.cpp.o
+[8/40] Building CXX object lingtouch_core/perception/CMakeFiles/lingtouch_perception.dir/src/depth_geometry.cpp.o
+[9/40] Building CXX object lingtouch_core/perception/CMakeFiles/lingtouch_perception.dir/src/ground_fit.cpp.o
+[10/40] Building CXX object lingtouch_core/perception/CMakeFiles/lingtouch_perception.dir/src/cs30_capture.cpp.o
+[11/40] Building CXX object lingtouch_core/perception/CMakeFiles/lingtouch_perception.dir/src/occupancy.cpp.o
+[12/40] Building CXX object lingtouch_core/agent/CMakeFiles/lingtouch_agent.dir/src/agent.cpp.o
+[13/40] Building CXX object lingtouch_core/perception/CMakeFiles/lingtouch_perception.dir/src/pipeline.cpp.o
+[14/40] Building CXX object lingtouch_core/agent/CMakeFiles/lingtouch_agent.dir/src/speech.cpp.o
+[15/40] Building CXX object lingtouch_core/agent/CMakeFiles/lingtouch_agent.dir/src/wake.cpp.o
+[16/40] Building CXX object lingtouch_core/CMakeFiles/lingtouch_engine.dir/src/report_json.cpp.o
+[17/40] Building CXX object lingtouch_core/CMakeFiles/lingtouch_engine.dir/src/engine.cpp.o
+[18/40] Building CXX object lingtouch_core/CMakeFiles/lingtouch_base.dir/src/config.cpp.o
+[19/40] Building CXX object lingtouch_core/CMakeFiles/lingtouch_engine.dir/src/session.cpp.o
+[20/40] Building CXX object lingtouch_core/CMakeFiles/lingtouch_engine.dir/src/interaction.cpp.o
+[21/40] Building C object lingtouch_core/perception/third_party/libusb/CMakeFiles/usb-1.0.dir/libusb/core.c.o
+[22/40] Building C object lingtouch_core/perception/third_party/libusb/CMakeFiles/usb-1.0.dir/libusb/hotplug.c.o
+[23/40] Building C object lingtouch_core/perception/third_party/libusb/CMakeFiles/usb-1.0.dir/libusb/descriptor.c.o
+[24/40] Building C object lingtouch_core/perception/third_party/libusb/CMakeFiles/usb-1.0.dir/libusb/strerror.c.o
+[25/40] Building C object lingtouch_core/perception/third_party/libusb/CMakeFiles/usb-1.0.dir/libusb/io.c.o
+[26/40] Building C object lingtouch_core/perception/third_party/libusb/CMakeFiles/usb-1.0.dir/libusb/sync.c.o
+[27/40] Linking CXX static library lingtouch_core\liblingtouch_base.a
+[28/40] Linking CXX static library lingtouch_core\perception\liblingtouch_perception.a
+[29/40] Building C object lingtouch_core/perception/third_party/libusb/CMakeFiles/usb-1.0.dir/libusb/os/linux_netlink.c.o
+[30/40] Building C object lingtouch_core/perception/third_party/libusb/CMakeFiles/usb-1.0.dir/libusb/os/linux_usbfs.c.o
+[31/40] Building C object lingtouch_core/perception/third_party/libusb/CMakeFiles/usb-1.0.dir/libusb/os/events_posix.c.o
+[32/40] Building C object lingtouch_core/perception/third_party/libusb/CMakeFiles/usb-1.0.dir/libusb/os/threads_posix.c.o
+[33/40] Linking CXX static library lingtouch_core\agent\liblingtouch_agent.a
+[34/40] Building CXX object lingtouch_core/CMakeFiles/lingtouch_engine.dir/src/recording.cpp.o
+[35/40] Linking CXX static library lingtouch_core\liblingtouch_engine.a
+[36/40] Building CXX object CMakeFiles/lingtouch_jni.dir/cs30_sensor_adapter.cpp.o
+[37/40] Linking C shared library lingtouch_core\perception\third_party\libusb\libusb-1.0.so
+[38/40] Building CXX object CMakeFiles/lingtouch_jni.dir/android_usb_transport.cpp.o
+[39/40] Building CXX object CMakeFiles/lingtouch_jni.dir/jni_bridge.cpp.o
+[40/40] Linking CXX shared library liblingtouch_jni.so

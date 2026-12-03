@@ -1,12 +1,14 @@
 // ArkTS（import core from 'libentry.so'）↔ 核心。只做转换，不放业务逻辑。
 //
-// 主路径：ArkTS 用 usbManager 执行启动表、用 usbSubmitTransfer 收等时包，每个传输回调
-// 调一次 pushIsoTransfer（按批：一次 32 个微帧），不是每包一次跨层调用。
-// 备选路径（真机清单里和主路径一起测）：usbManager.getFileDescriptor 拿 fd，交给 openFd，
-// 由 native 的 libusb_wrap_sys_device 走和安卓相同的流程。
+// 主应用使用 camera_napi 的异步 SensorAdapter 接口。以下旧协议接口保留供离线工具验证。
 #include "napi/native_api.h"
+#include "camera_napi.h"
+#include "napi_bytes.h"
+#include "interaction_napi.h"
+#include "recording_napi.h"
 
 #include <cstdint>
+#include <cmath>
 #include <cstring>
 #include <memory>
 #include <mutex>
@@ -14,6 +16,7 @@
 #include <vector>
 
 #include "../../../../../common/imu_input.h"
+#include "../../../../../common/debug_recording.h"
 #include "lingtouch/config.h"
 #include "lingtouch/engine.h"
 #include "lingtouch/perception/cs30_protocol.h"
@@ -28,8 +31,10 @@ using namespace lingtouch;
 namespace {
 
 std::mutex g_mutex;
-std::unique_ptr<Engine> g_engine;
+std::shared_ptr<Engine> g_engine;
+std::shared_ptr<Interaction> g_interaction;
 ImuInput g_imu;
+std::shared_ptr<DebugRecording> g_recording=std::make_shared<DebugRecording>();
 std::string g_last_error;
 #ifdef LINGTOUCH_HARMONY_LIBUSB
 std::unique_ptr<Cs30LibusbSource> g_libusb;
@@ -77,29 +82,7 @@ bool get_double(napi_env env, napi_value v, double* out) { return napi_get_value
 
 // ArrayBuffer 或 TypedArray（Uint8Array 等）→ 指针和字节数，不拷贝
 bool get_bytes(napi_env env, napi_value v, const uint8_t** data, size_t* size) {
-  bool is_ab = false;
-  napi_is_arraybuffer(env, v, &is_ab);
-  if (is_ab) {
-    void* p = nullptr;
-    if (napi_get_arraybuffer_info(env, v, &p, size) != napi_ok) return false;
-    *data = static_cast<const uint8_t*>(p);
-    return true;
-  }
-  bool is_ta = false;
-  napi_is_typedarray(env, v, &is_ta);
-  if (!is_ta) return false;
-  napi_typedarray_type type;
-  size_t length = 0, offset = 0;
-  void* p = nullptr;
-  napi_value ab;
-  if (napi_get_typedarray_info(env, v, &type, &length, &p, &ab, &offset) != napi_ok) return false;
-  size_t element = 1;
-  if (type == napi_int16_array || type == napi_uint16_array) element = 2;
-  if (type == napi_int32_array || type == napi_uint32_array || type == napi_float32_array) element = 4;
-  if (type == napi_float64_array) element = 8;
-  *data = static_cast<const uint8_t*>(p);
-  *size = length * element;
-  return true;
+  return lingtouch_napi_bytes(env, v, data, size);
 }
 
 Engine* engine(napi_env env) {
@@ -113,17 +96,18 @@ napi_value Init(napi_env env, napi_callback_info) {
   if (g_engine) return str(env, "");
   Result<Config> config = default_config();
   if (!config) return str(env, "默认参数有误：" + config.error());
-  g_engine = std::make_unique<Engine>(config.value());
+  g_engine = std::make_shared<Engine>(config.value());
+  g_interaction = std::make_shared<Interaction>(config.value());
   return str(env, "");
 }
 
 napi_value StartImu(napi_env env, napi_callback_info) {
-  const Status started = g_imu.start();
+  const Status started = g_recording->start_imu(g_imu);
   return str(env, started.message);
 }
 
 napi_value StopImu(napi_env env, napi_callback_info) {
-  g_imu.stop();
+  g_recording->stop_imu(g_imu);
   return undefined(env);
 }
 
@@ -137,12 +121,12 @@ napi_value PushImuNotify(napi_env env, napi_callback_info info) {
     napi_throw_type_error(env, nullptr, "需要 IMU 通知原始字节");
     return nullptr;
   }
-  g_imu.push(data, size, received_ns);
+  g_recording->imu_notify(g_imu, data, size, received_ns);
   return undefined(env);
 }
 
 napi_value LatestImu(napi_env env, napi_callback_info) {
-  return str(env, g_imu.latest_text());
+  return str(env, g_recording->latest_imu(g_imu));
 }
 
 // protocolInfo(): { vendorId, productId, isoEndpoint, controlTimeoutMs, libusbAvailable }
@@ -226,6 +210,7 @@ napi_value ResetStream(napi_env env, napi_callback_info) {
   Engine* e = engine(env);
   if (!e) return nullptr;
   e->reset_stream();
+  if(g_interaction)g_interaction->invalidate();
   return undefined(env);
 }
 
@@ -275,7 +260,7 @@ napi_value ConfigText(napi_env env, napi_callback_info) {
   return e ? str(env, format_config(e->config())) : nullptr;
 }
 
-// 0 = 配置里没设定（待 Hsinlung 定），1 = flat，2 = raised
+// 0 = 配置里留空，1 = flat，2 = raised
 napi_value ConfigUnknownPolicy(napi_env env, napi_callback_info) {
   Engine* e = engine(env);
   if (!e) return nullptr;
@@ -304,12 +289,39 @@ napi_value EncodeLatest(napi_env env, napi_callback_info info) {
   return out;
 }
 
+// encodeLatestPcb12(policy): ArrayBuffer（新板 10 字节）或 undefined（原因见 lastError()）。
+// 出行图按 C4-AI 决赛版拼成一帧（主阵 = 出行图，信号位 = 缩略），同时凸起上限取自配置 tactile.max_raised_dots。
+napi_value EncodeLatestPcb12(napi_env env, napi_callback_info info) {
+  napi_value argv[1];
+  if (!get_args(env, info, 1, argv)) return nullptr;
+  Engine* e = engine(env);
+  if (!e) return nullptr;
+  double policy = 0;
+  get_double(env, argv[0], &policy);
+  if(!std::isfinite(policy) || (policy!=1 && policy!=2)) {
+    std::lock_guard<std::mutex> lock(g_mutex);g_last_error="未知格表示必须选择平或凸";return undefined(env);
+  }
+  g_interaction->update(e->latest_grid());
+  Result<Pcb12Encoded> f = g_interaction->encode(static_cast<UnknownCellPolicy>(static_cast<int>(policy)));
+  if (!f) {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    g_last_error = f.error();
+    return undefined(env);
+  }
+  napi_value out;
+  void* p = nullptr;
+  napi_create_arraybuffer(env, kPcb12Modules, &p, &out);
+  std::memcpy(p, f.value().bytes.data(), kPcb12Modules);
+  return out;
+}
+
 napi_value LastError(napi_env env, napi_callback_info) {
   std::lock_guard<std::mutex> lock(g_mutex);
   return str(env, g_last_error);
 }
 
 napi_value PlaneCheck(napi_env env, napi_callback_info) {
+  if (g_recording->active()) return str(env, "录制中，算法暂停");
   Engine* e = engine(env);
   if (!e) return nullptr;
   DepthFrame frame;
@@ -343,6 +355,7 @@ napi_value SaveLatestFrame(napi_env env, napi_callback_info info) {
 
 // processFrameFile(path): string —— 栅格 JSON（含 digest）；失败时 {"error": …}。真机验收第 3 条
 napi_value ProcessFrameFile(napi_env env, napi_callback_info info) {
+  if (g_recording->active()) return str(env, "{\"error\":\"录制中，算法暂停\"}");
   napi_value argv[1];
   if (!get_args(env, info, 1, argv)) return nullptr;
   Engine* e = engine(env);
@@ -420,6 +433,7 @@ static napi_value RegisterExports(napi_env env, napi_value exports) {
       {"configText", nullptr, ConfigText, nullptr, nullptr, nullptr, napi_default, nullptr},
       {"configUnknownPolicy", nullptr, ConfigUnknownPolicy, nullptr, nullptr, nullptr, napi_default, nullptr},
       {"encodeLatest", nullptr, EncodeLatest, nullptr, nullptr, nullptr, napi_default, nullptr},
+      {"encodeLatestPcb12", nullptr, EncodeLatestPcb12, nullptr, nullptr, nullptr, napi_default, nullptr},
       {"lastError", nullptr, LastError, nullptr, nullptr, nullptr, napi_default, nullptr},
       {"planeCheck", nullptr, PlaneCheck, nullptr, nullptr, nullptr, napi_default, nullptr},
       {"saveLatestFrame", nullptr, SaveLatestFrame, nullptr, nullptr, nullptr, napi_default, nullptr},
@@ -429,10 +443,28 @@ static napi_value RegisterExports(napi_env env, napi_value exports) {
       {"libusbLog", nullptr, LibusbLog, nullptr, nullptr, nullptr, napi_default, nullptr},
   };
   napi_define_properties(env, exports, sizeof(desc) / sizeof(desc[0]), desc);
+  register_camera_api(env,exports,[]{std::lock_guard<std::mutex> lock(g_mutex);return g_engine;},
+    []{std::shared_ptr<Interaction> interaction;
+      {std::lock_guard<std::mutex> lock(g_mutex);interaction=g_interaction;}
+      if(interaction)interaction->invalidate();},
+    [](Engine& engine,const FrameBundle& frame){return g_recording->frame(engine,frame);});
+  register_recording_api(env,exports,
+    []{std::lock_guard<std::mutex> lock(g_mutex);return g_engine;},g_recording,&g_imu,
+    []{std::shared_ptr<Interaction> interaction;
+      {std::lock_guard<std::mutex> lock(g_mutex);interaction=g_interaction;}
+      if(interaction)interaction->invalidate();});
+  register_interaction_api(env,exports,
+    []{std::lock_guard<std::mutex> lock(g_mutex);return g_interaction;},
+    []{std::lock_guard<std::mutex> lock(g_mutex);return g_engine;});
   return exports;
 }
 EXTERN_C_END
 
+#ifdef NODE_API_MODULE_GET_API_VERSION
+// Node host tests must register separately for every Worker environment.
+NAPI_MODULE(entry, RegisterExports)
+#else
 static napi_module g_module = {1, 0, nullptr, RegisterExports, "entry", nullptr, {nullptr}};
 
 extern "C" __attribute__((constructor)) void RegisterEntryModule(void) { napi_module_register(&g_module); }
+#endif
